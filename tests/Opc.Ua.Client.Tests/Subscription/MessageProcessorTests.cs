@@ -1109,6 +1109,92 @@ namespace Opc.Ua.Client.Subscriptions
             }
         }
 
+        /// <summary>
+        /// A keep-alive that arrives before any data message still proves the
+        /// messages the server lists before it were sent: the response that
+        /// carried the first message can be lost, for example when it answered
+        /// a Publish request of a publish worker that stopped while the session
+        /// had no subscription. The first message must be republished, or a
+        /// subscription whose values do not change never receives it.
+        /// </summary>
+        [Test]
+        public async Task KeepAliveBeforeFirstDataMessageRepublishesMissingFirstMessageAsync()
+        {
+            SetupRepublish();
+
+            var sut = new TestMessageProcessor(m_mockServices.Object,
+                m_completion, m_telemetry)
+            {
+                Id = 29
+            };
+            await using (sut.ConfigureAwait(false))
+            {
+                // Data message 1 is lost; the keep-alive names 2 as next.
+                sut.KeepAliveNotificationReceived.Reset();
+                await sut.OnPublishReceivedAsync(
+                    new NotificationMessage { SequenceNumber = 2 },
+                    [1], []).ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync()
+                    .WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+
+                Assert.That(sut.ReceivedSequenceNumbers,
+                    Is.EqualTo(new uint[] { 1, 2 }));
+                Assert.That(sut.RepublishMessageCount, Is.EqualTo(1));
+                Assert.That(sut.LastDataSequenceNumberProcessed, Is.EqualTo(1));
+
+                // The data message that reuses 2 is not a gap.
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2),
+                    [1, 2], []).ConfigureAwait(false);
+                await WaitForDataSeqNumberAsync(sut, 2).ConfigureAwait(false);
+
+                Assert.That(sut.RepublishMessageCount, Is.EqualTo(1));
+                m_mockServices.Verify(
+                    c => c.RepublishAsync(
+                        It.IsAny<RequestHeader>(),
+                        It.IsAny<uint>(),
+                        It.Is<uint>(s => s == 1),
+                        It.IsAny<CancellationToken>()),
+                    Times.Once);
+            }
+        }
+
+        /// <summary>
+        /// A keep-alive before any data message with nothing older available
+        /// does not republish anything.
+        /// </summary>
+        [Test]
+        public async Task KeepAliveBeforeFirstDataMessageWithoutOlderAvailabilityDoesNotRepublishAsync()
+        {
+            SetupRepublish();
+
+            var sut = new TestMessageProcessor(m_mockServices.Object,
+                m_completion, m_telemetry)
+            {
+                Id = 30
+            };
+            await using (sut.ConfigureAwait(false))
+            {
+                sut.KeepAliveNotificationReceived.Reset();
+                await sut.OnPublishReceivedAsync(
+                    new NotificationMessage { SequenceNumber = 1 },
+                    [], []).ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync()
+                    .WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+
+                Assert.That(sut.RepublishMessageCount, Is.Zero);
+                Assert.That(sut.LastDataSequenceNumberProcessed, Is.Zero);
+                m_mockServices.Verify(
+                    c => c.RepublishAsync(
+                        It.IsAny<RequestHeader>(),
+                        It.IsAny<uint>(),
+                        It.IsAny<uint>(),
+                        It.IsAny<CancellationToken>()),
+                    Times.Never);
+            }
+        }
+
         [Test]
         public async Task EmptyNotificationDataIsTreatedAsKeepAliveAsync()
         {
