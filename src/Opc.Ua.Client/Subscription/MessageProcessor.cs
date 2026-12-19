@@ -1501,7 +1501,14 @@ namespace Opc.Ua.Client.Subscriptions
             uint prevDataSeq = LastDataSequenceNumberProcessed;
             if (prevDataSeq == 0)
             {
-                // Nothing to compare against yet (first message after create).
+                // No data message was delivered yet (first message after
+                // create). The keep-alive still proves that the messages the
+                // server holds before it were sent and never received.
+                await RecoverBeforeFirstKeepAliveAsync(
+                    keepAliveSeqNum,
+                    availableSequenceNumbers,
+                    ct)
+                    .ConfigureAwait(false);
                 return;
             }
             uint delta = unchecked(keepAliveSeqNum - prevDataSeq);
@@ -1594,6 +1601,66 @@ namespace Opc.Ua.Client.Subscriptions
 
             UpdateGapTimer(advanced: LastDataSequenceNumberProcessed != prevDataSeq);
             await DrainPendingMessagesAsync(ct).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Republish the data messages a keep-alive proves are missing when no
+        /// data message was delivered yet. The keep-alive carries the sequence
+        /// number of the next message to be sent, so every message the server
+        /// still lists as available before it was sent and never received. This
+        /// happens when the response that carried the first message was lost,
+        /// for example because the Publish request it answered was issued by a
+        /// publish worker that stopped while the session had no subscription;
+        /// the server is free to answer any outstanding Publish request of the
+        /// session with the notifications of a subscription created later.
+        /// Without recovery, a subscription whose values do not change would
+        /// never receive its first notification.
+        /// </summary>
+        /// <param name="keepAliveSeqNum">The sequence number of the
+        /// keep-alive.</param>
+        /// <param name="availableSequenceNumbers">The availability snapshot
+        /// from the Publish response containing this keep-alive.</param>
+        /// <param name="ct">Cancellation token.</param>
+        private async ValueTask RecoverBeforeFirstKeepAliveAsync(
+            uint keepAliveSeqNum,
+            IReadOnlyList<uint> availableSequenceNumbers,
+            CancellationToken ct)
+        {
+            if (m_pendingMessages.Count != 0)
+            {
+                // Buffered data messages recover what precedes them once
+                // their reorder grace ends.
+                return;
+            }
+            var candidates = new HashSet<uint>();
+            for (int i = 0; i < availableSequenceNumbers.Count; i++)
+            {
+                uint seq = availableSequenceNumbers[i];
+                if (seq != 0 && IsNewerSequenceNumber(keepAliveSeqNum, seq))
+                {
+                    candidates.Add(seq);
+                }
+            }
+            if (candidates.Count == 0)
+            {
+                // Nothing the server holds precedes the keep-alive.
+                return;
+            }
+            RememberGapAvailability(
+                availableSequenceNumbers,
+                0,
+                keepAliveSeqNum);
+
+            // Nothing delivered precedes these messages, so a message that
+            // cannot be recovered does not hold back the ones behind it.
+            foreach (uint seq in SortAscendingWrapAware(candidates.ToArray()))
+            {
+                if (await TryRepublishAsync(seq, keepAliveSeqNum, ct).ConfigureAwait(false))
+                {
+                    LastDataSequenceNumberProcessed = seq;
+                }
+            }
+            await DrainPendingMessagesAsync(ct, advanced: true).ConfigureAwait(false);
         }
 
         /// <summary>
